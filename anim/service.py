@@ -31,8 +31,27 @@ Endpoints (all JSON, all exact rationals as ``"p/q"`` strings):
     Response: confirmation only if the curve is still equivalent in the
     current output.
 
+Distribution clearance (see ``anim/distribution.py``; also mounted under
+``/distribution/...``):
+
+``POST /materials/register``, ``GET /materials``
+    Immutable content-addressed material versions (original segments or
+    replacement segments), keyed by kind/clip/segment/joint/time/controls.
+
+``POST /licenses``, ``GET /licenses``, ``POST /licenses/withdraw``
+    Unique licences covering version ids with region, half-open date range
+    and a shared rational shot-duration quota; withdrawal runs the
+    occupancy-order cancellation cascade.
+
+``POST /packages``, ``GET /packages``, ``GET /packages/<id>``,
+``POST /packages/<id>/claim``
+    Distribution packages with frozen solved deliveries and exact usage;
+    atomic lex-min quota allocation over pending packages; claim formally
+    deducts and re-serves the frozen curves.
+
 The server binds to loopback by default and takes a ``--port``; it is meant
-for local verification, not for exposure.
+for local verification, not for exposure.  ``serve(..., state_path=...)``
+attaches a ``DistributionStore``; ``None`` keeps distribution state in memory.
 """
 
 import json
@@ -41,6 +60,7 @@ import traceback
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import distribution as dist
 from . import material, output as out_mod, plan as plan_mod, signing
 from .rational import json_num, to_frac
 
@@ -124,7 +144,7 @@ def _depths(clips):
 # --------------------------------------------------------------- routes
 
 
-def route(handler, path, body):
+def route(handler, method, path, body):
     if path == "/health":
         return {"status": "ok",
                 "check": str(Fraction(1, 3) + Fraction(1, 6))}
@@ -139,7 +159,24 @@ def route(handler, path, body):
         return signoffs_capture(body)
     if path == "/review/confirm":
         return review_confirm(body)
+    if _is_distribution_path(path):
+        store = getattr(handler.server, "distribution", None)
+        if store is None:  # direct route() use without serve() wiring
+            store = dist.DistributionStore(None)
+            try:
+                handler.server.distribution = store
+            except Exception:  # noqa: BLE001 - server may be a stub
+                pass
+        return dist.route(store, method, path, body)
     raise ApiError(404, f"no route {path!r}")
+
+
+def _is_distribution_path(path):
+    return (path.startswith("/materials") or path.startswith("/licenses")
+            or path.startswith("/packages")
+            or path.startswith("/distribution/")
+            or path in ("/materials", "/licenses", "/packages",
+                        "/distribution"))
 
 
 def _world_and_output(body):
@@ -275,9 +312,12 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_json()
             else:
                 body = {}
-            result = route(self, path, body)
+            result = route(self, method, path, body)
             self._send(200, result)
         except ApiError as exc:
+            self._send(exc.status, {"error": exc.message,
+                                    "detail": _jsonable(exc.detail)})
+        except dist.DistError as exc:
             self._send(exc.status, {"error": exc.message,
                                     "detail": _jsonable(exc.detail)})
         except (material.MaterialError, plan_mod.PlanError,
@@ -289,6 +329,13 @@ class Handler(BaseHTTPRequestHandler):
                              "detail": str(exc)})
 
 
-def serve(host="127.0.0.1", port=8765):
+def serve(host="127.0.0.1", port=8765, state_path=None):
+    """Start the HTTP server.
+
+    ``state_path`` points at the JSON file used to persist the distribution
+    registry (versions, licenses, packages).  ``None`` keeps the distribution
+    state in memory only (used by the unit tests).
+    """
     httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.distribution = dist.DistributionStore(state_path)
     return httpd
